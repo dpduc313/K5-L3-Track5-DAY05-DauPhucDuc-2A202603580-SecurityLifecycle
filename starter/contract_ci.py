@@ -4,6 +4,14 @@ from lib.contracts import (contract_columns, contract_primary_key, enum, fixture
                            migration_matches, valid_contract, version)
 from lib.types import Approval, Change, CiResult, Contract, Migration, Ownership
 
+# Chỉ mở rộng kiểu số nguyên là tương thích. Mọi đổi kiểu khác đều phá tương thích.
+_WIDENING_TYPES = {("int", "bigint")}
+
+# Mức bump tối thiểu của từng dạng thay đổi tương thích.
+_COMPATIBLE_BUMP = {"DESCRIPTION": "patch"}
+
+_BUMP_RANK = {"patch": 0, "minor": 1, "major": 2}
+
 
 def classify_changes(base: Contract, proposed: Contract) -> list[Change]:
     """Nhận hợp đồng ODCS base và candidate đã đọc.
@@ -24,8 +32,41 @@ def classify_changes(base: Contract, proposed: Contract) -> list[Change]:
         classification = "BREAKING" if new[field].get("required") else "COMPATIBLE"
         changes.append(Change(field, "ADD", classification, after=new[field]))
     # Cột chung: dùng logical_type, enum, required, description, classification.
+    for field in sorted(old.keys() & new.keys()):
+        before, after = old[field], new[field]
+
+        old_type, new_type = logical_type(before), logical_type(after)
+        if old_type != new_type:
+            widening = (old_type, new_type) in _WIDENING_TYPES
+            changes.append(Change(field, "TYPE", "COMPATIBLE" if widening else "BREAKING",
+                                  before, after))
+
+        was_required, is_required = bool(before.get("required")), bool(after.get("required"))
+        if was_required != is_required:
+            # Nới điều kiện là tương thích; thắt lại thì consumer cũ gửi thiếu cột.
+            changes.append(Change(field, "REQUIRED", "COMPATIBLE" if was_required else "BREAKING",
+                                  before, after))
+
+        old_enum, new_enum = enum(before), enum(after)
+        if old_enum != new_enum:
+            # Miền rộng ra là tương thích. Thu hẹp, hoặc thêm miền vào cột chưa có miền,
+            # đều loại bỏ giá trị mà consumer đang gửi.
+            widening = new_enum is None or (old_enum is not None and set(old_enum) <= set(new_enum))
+            changes.append(Change(field, "ENUM", "COMPATIBLE" if widening else "BREAKING",
+                                  before, after))
+
+        if before.get("description") != after.get("description"):
+            changes.append(Change(field, "DESCRIPTION", "COMPATIBLE", before, after))
+
+        if before.get("classification") != after.get("classification"):
+            changes.append(Change(field, "CLASSIFICATION", "COMPATIBLE", before, after))
+
     # Khóa chính: so contract_primary_key(base) với contract_primary_key(proposed).
-    raise NotImplementedError("TODO CP3: classify_changes")
+    old_key, new_key = contract_primary_key(base), contract_primary_key(proposed)
+    if old_key != new_key:
+        changes.append(Change("", "PRIMARY_KEY", "BREAKING", old_key, new_key))
+
+    return changes
 
 
 def required_bump(changes: list[Change]) -> Literal["major", "minor", "patch"]:
@@ -36,7 +77,22 @@ def required_bump(changes: list[Change]) -> Literal["major", "minor", "patch"]:
 
     Khi bị kẹt, xem docs/PSEUDOCODE.md và Ch4 s32–s44, Ch6 s59–s66 và s95.
     """
-    raise NotImplementedError("TODO CP3: required_bump")
+    levels = ["patch"]
+    for change in changes:
+        if change.classification == "BREAKING":
+            levels.append("major")
+        else:
+            levels.append(_COMPATIBLE_BUMP.get(change.kind, "minor"))
+    return max(levels, key=_BUMP_RANK.__getitem__)
+
+
+def _reached(base_version: tuple, proposed_version: tuple, level: str) -> bool:
+    """True khi candidate đã tăng phiên bản tới đúng mức level so với base."""
+    if level == "major":
+        return proposed_version[0] > base_version[0]
+    if level == "minor":
+        return proposed_version[:2] > base_version[:2]
+    return proposed_version > base_version
 
 
 def contract_gate(base: Contract, proposed: Contract, migration: Migration | None,
@@ -58,4 +114,31 @@ def contract_gate(base: Contract, proposed: Contract, migration: Migration | Non
             or base.document["id"] != proposed.document["id"]):
         return CiResult("BLOCK", "INVALID_CONTRACT")
     changes = classify_changes(base, proposed)
-    raise NotImplementedError("TODO CP3: contract_gate")
+
+    minimum = required_bump(changes)
+    base_version, proposed_version = version(base), version(proposed)
+    major_bump = _reached(base_version, proposed_version, "major")
+
+    if minimum == "major" and not major_bump:
+        return CiResult("BLOCK", "BREAKING_REQUIRES_MAJOR", "SKIPPED", changes)
+    if not _reached(base_version, proposed_version, minimum):
+        return CiResult("BLOCK", "VERSION_BUMP_TOO_SMALL", "SKIPPED", changes)
+
+    if major_bump:
+        # Phê duyệt phải gắn đúng phiên bản đích và đúng digest của chính tệp candidate,
+        # để một phê duyệt cũ không hợp thức hóa bản sửa sau đó.
+        approved = {approval.consumer_id for approval in trusted_approvals
+                    if approval.to_version == proposed.document["version"]
+                    and approval.candidate_sha256 == proposed.sha256}
+        if not ownership.required_consumers <= approved:
+            return CiResult("BLOCK", "MISSING_CONSUMER_APPROVAL", "SKIPPED", changes)
+        if not migration_matches(base, proposed, migration):
+            return CiResult("BLOCK", "MIGRATION_MISMATCH", "SKIPPED", changes)
+
+    # Fixture chạy cuối, sau khi các điều kiện trước đã qua, để xác nhận consumer
+    # đọc được dữ liệu theo schema mới. Migration chỉ truyền khi tăng major.
+    if not fixture_valid(proposed, rows, migration if major_bump else None):
+        return CiResult("BLOCK", "FIXTURE_FAILED", "FAIL", changes)
+
+    reason = "MIGRATION_VERIFIED" if major_bump else "COMPATIBLE_CHANGE"
+    return CiResult("PASS", reason, "PASS", changes)

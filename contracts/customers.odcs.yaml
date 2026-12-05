@@ -7,10 +7,14 @@ schema:
   - name: customers
     logicalType: object
     properties:
-      - {name: customer_id, logicalType: string, required: true, primaryKey: true} # TODO CP5: add classification
-      - {name: full_name, logicalType: string} # TODO CP5: add classification
-      - {name: email, logicalType: string} # TODO CP5: add classification
-      - {name: phone, logicalType: string} # TODO CP5: add classification
-      - {name: national_id, logicalType: string} # TODO CP5: add classification
-      - {name: region, logicalType: string} # TODO CP5: add classification
-      - {name: segment, logicalType: string} # TODO CP5: add classification
+      # Mã nội bộ để nối bảng. Vẫn liên kết được với một cá nhân nên không công bố ra ngoài.
+      - {name: customer_id, logicalType: string, required: true, primaryKey: true, classification: internal}
+      # Bốn cột dưới đây định danh trực tiếp một người.
+      - {name: full_name, logicalType: string, classification: restricted}
+      - {name: email, logicalType: string, classification: restricted}
+      - {name: phone, logicalType: string, classification: restricted}
+      - {name: national_id, logicalType: string, classification: restricted}
+      # Ba giá trị phân loại thô, dùng làm điều kiện lọc quyền của view agent.
+      - {name: region, logicalType: string, classification: public}
+      # Thuộc tính kinh doanh.
+      - {name: segment, logicalType: string, classification: internal}
